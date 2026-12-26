@@ -310,6 +310,7 @@ Magnify icons = Symbole vergrößern
 Middle-click to close an app = App mit Mittelklick schließen
 Closes all its windows instead of opening a new one = Schließt alle ihre Fenster, statt ein neues zu öffnen
 App icon size = Größe der App-Symbole
+App icon corners = Ecken der App-Symbole
 Show names while pointing = Namen beim Zeigen einblenden
 Hidden from the bar = In der Leiste ausgeblendet
 Show again = Wieder anzeigen
