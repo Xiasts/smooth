@@ -1342,11 +1342,25 @@ impl App {
             return;
         }
         if code == FLASH {
-            if h != self.st.active && self.st.attention.insert(h) {
-                self.dirty |= topic::APPS;
-                if let Some(id) = self.st.owner.get(&h).cloned() {
-                    self.poke(&self.st.icon_of(&id, h), Poke::Hop(LEAP));
-                    self.flashes(&id);
+            let root = wins::root_owner(h);
+            let front = wins::foreground();
+            let front_root = if front != 0 { wins::root_owner(front) } else { 0 };
+            let front_is_ours = self.screens.iter().any(|s| s.input == front || s.input == front_root);
+            let flashing_app = self.st.owner.get(&h).cloned();
+            let front_pid = if front != 0 && !front_is_ours && !self.st.owner.contains_key(&front_root) && !self.st.owner.contains_key(&front) { wins::app_pid(front) } else { 0 };
+            let active_app = active_app_id(&self.st, front, front_root, front_is_ours, front_pid);
+            match flash_action(h, root, self.st.active, front, front_root, flashing_app.as_deref(), active_app.as_deref()) {
+                FlashAction::Ignore => {}
+                action => {
+                    if self.st.attention.insert(h) {
+                        self.dirty |= topic::APPS;
+                        if let Some(id) = flashing_app {
+                            if action == FlashAction::Notify {
+                                self.poke(&self.st.icon_of(&id, h), Poke::Hop(LEAP));
+                                self.flashes(&id);
+                            }
+                        }
+                    }
                 }
             }
             return;
@@ -1523,13 +1537,18 @@ impl App {
         // A window can belong to another one and still have a place of its own in the list.
         let own = self.st.wins.iter().any(|w| w.hwnd == front);
         smooth_core::tasks::used(&mut self.recent, if own { front } else { h });
+        let mut cleared = self.st.attention.remove(&h);
+        if front != h {
+            cleared |= self.st.attention.remove(&front);
+        }
         if self.st.active != h {
             self.screen_time();
             self.st.active = h;
-            self.st.attention.remove(&h);
             if let Some(id) = self.st.owner.get(&h) {
                 self.st.blinking.remove(id);
             }
+            self.dirty |= topic::APPS;
+        } else if cleared {
             self.dirty |= topic::APPS;
         }
         // The time goes to the browser, not to a profile that may be gone tomorrow.
@@ -3765,6 +3784,48 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
     (listening && playing).then_some(incoming)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlashAction {
+    /// The flashing window (or its root owner) is already in front.
+    Ignore,
+    /// Another window of the active app flashed: mark the window without hopping or popping a pill notice.
+    MarkOnly,
+    /// A background app flashed: mark the window, hop its icon, and show the pill notice.
+    Notify,
+}
+
+/// The app currently in front, using `front_pid` to recognise newly opened unowned dialogs before `Tick::Windows` runs.
+fn active_app_id(st: &State, front: isize, front_root: isize, front_is_ours: bool, front_pid: u32) -> Option<String> {
+    if front == 0 || front_is_ours {
+        return st.owner.get(&st.active).cloned();
+    }
+    for h in [front_root, front] {
+        if h != 0 {
+            if let Some(id) = st.owner.get(&h) {
+                return Some(id.clone());
+            }
+        }
+    }
+    if front_pid != 0 {
+        if let Some(w) = st.wins.iter().find(|w| w.pid == front_pid) {
+            return st.owner.get(&w.hwnd).cloned();
+        }
+    }
+    None
+}
+
+/// How to respond to a `HSHELL_FLASH` for `flashing` (whose root owner is `flashing_root`).
+fn flash_action(flashing: isize, flashing_root: isize, active: isize, front: isize, front_root: isize, flashing_app: Option<&str>, active_app: Option<&str>) -> FlashAction {
+    let same_window = flashing == active || (flashing_root != 0 && flashing_root == active) || (front != 0 && (flashing == front || (flashing_root != 0 && flashing_root == front_root)));
+    if same_window {
+        return FlashAction::Ignore;
+    }
+    if flashing_app.is_some_and(|id| active_app == Some(id)) {
+        return FlashAction::MarkOnly;
+    }
+    FlashAction::Notify
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3863,5 +3924,38 @@ mod tests {
         assert!(!power_source_changed(base, Some(bat(80, true, false, false, Some(240)))));
         assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
         assert!(!power_source_changed(None, None));
+    }
+
+    #[test]
+    fn flash_ignores_active_window_and_owned_modal_dialogs() {
+        // An owned modal dialog flashing while its owner is active.
+        assert_eq!(flash_action(20, 10, 10, 20, 10, Some("app"), Some("app")), FlashAction::Ignore);
+        // The owner flashing while its owned modal dialog is in front, even before `st.active` updates.
+        assert_eq!(flash_action(10, 10, 99, 20, 10, Some("app"), Some("app")), FlashAction::Ignore);
+        // An unowned warning dialog flashing while already in front, before `st.active` updates.
+        assert_eq!(flash_action(20, 20, 10, 20, 20, Some("app"), Some("app")), FlashAction::Ignore);
+        // Another window of the same active app (e.g. unowned warning dialog) does not trigger a pill notice.
+        assert_eq!(flash_action(20, 20, 10, 10, 10, Some("app"), Some("app")), FlashAction::MarkOnly);
+        // A different background app still notifies normally.
+        assert_eq!(flash_action(30, 30, 10, 10, 10, Some("other"), Some("app")), FlashAction::Notify);
+        // When the desktop is in front (`active_app == None`), a background app flash still notifies.
+        assert_eq!(flash_action(10, 10, 99, 99, 99, Some("app"), None), FlashAction::Notify);
+    }
+
+    #[test]
+    fn active_app_id_resolves_new_unowned_dialogs_without_matching_desktop() {
+        let mut st = State::new(Config::default(), util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.wins.push(wins::Win { hwnd: 10, title: "Editor".into(), aumid: String::new(), exe: String::new(), pid: 4242, minimized: false, monitor: 1 });
+        st.owner.insert(10, "editor".into());
+        st.active = 10;
+
+        // Owned dialog whose root owner is in `st.owner`.
+        assert_eq!(active_app_id(&st, 20, 10, false, 0).as_deref(), Some("editor"));
+        // Brand-new unowned dialog not yet in `st.owner`, matched via its process ID.
+        assert_eq!(active_app_id(&st, 21, 21, false, 4242).as_deref(), Some("editor"));
+        // Desktop / shell foreground (`front_pid == 0`) does not fall back to stale `st.active`.
+        assert_eq!(active_app_id(&st, 30, 30, false, 0), None);
+        // Smooth's own overlay window falls back to `st.active`.
+        assert_eq!(active_app_id(&st, 40, 40, true, 0).as_deref(), Some("editor"));
     }
 }

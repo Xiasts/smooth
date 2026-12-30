@@ -259,6 +259,18 @@ pub fn menu_of(process: u32, known: impl Fn(isize) -> bool) -> bool {
         open || !known(h) && IsWindowVisible(hwnd(h)).as_bool() && !IsIconic(hwnd(h)).as_bool()
     }
 }
+/// The process behind an app window `h`, looking inside a Store app frame and returning 0 for desktop shell windows.
+pub fn app_pid(h: isize) -> u32 {
+    if h == 0 {
+        return 0;
+    }
+    let w = hwnd(h);
+    match class(w).as_str() {
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => 0,
+        "ApplicationFrameWindow" => unsafe { FindWindowExW(Some(w), None, w!("Windows.UI.Core.CoreWindow"), None).map_or(0, pid) },
+        _ => pid(w),
+    }
+}
 /// The window itself, or the main one if it is a dialog of it.
 pub fn root_owner(h: isize) -> isize {
     unsafe { id(GetAncestor(hwnd(h), GA_ROOTOWNER)) }
